@@ -21,7 +21,7 @@ st.caption(
     "PDF Pair Trading Methodology + Correlation Filter (>0.80)"
 )
 
-CORRELATION_THRESHOLD = 0.80
+CORRELATION_THRESHOLD = 0.75
 
 # -------------------------------------------------------
 # LOAD MASTER FILE
