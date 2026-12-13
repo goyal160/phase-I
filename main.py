@@ -3,299 +3,325 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 
+from itertools import combinations
 from scipy.stats import norm
-import plotly.graph_objects as go
+
+# --------------------------------------------------
+# PAGE CONFIG
+# --------------------------------------------------
 
 st.set_page_config(
-    page_title="Pair Trading - PDF Method",
+    page_title="Pair Trading Scanner",
     layout="wide"
 )
 
-st.title("Pair Trading Screener (PDF Methodology)")
+st.title("Pair Trading Scanner (PDF Methodology)")
 
-# ---------------------------
-# Inputs
-# ---------------------------
-
-ticker1 = st.text_input(
-    "Stock A",
-    "AXISBANK.NS"
-)
-
-ticker2 = st.text_input(
-    "Stock B",
-    "ICICIBANK.NS"
-)
-
-lookback = st.selectbox(
-    "Period",
-    ["1y","2y","3y"],
-    index=1
-)
-
-# ---------------------------
-# Download
-# ---------------------------
+# --------------------------------------------------
+# LOAD MASTER FILE
+# --------------------------------------------------
 
 @st.cache_data
-def get_data(t1, t2, period):
+def load_master():
+
+    df = pd.read_csv("screener_stocks.csv")
+
+    df = df[["Instrument", "Sector"]]
+
+    df = df.dropna()
+
+    df["Ticker"] = df["Instrument"].astype(str) + ".NS"
+
+    return df
+
+
+master_df = load_master()
+
+# --------------------------------------------------
+# SECTOR SELECTION
+# --------------------------------------------------
+
+sector_list = sorted(
+    master_df["Sector"].unique()
+)
+
+selected_sector = st.selectbox(
+    "Select Sector",
+    sector_list
+)
+
+# --------------------------------------------------
+# GET STOCKS OF SELECTED SECTOR
+# --------------------------------------------------
+
+sector_df = master_df[
+    master_df["Sector"] == selected_sector
+]
+
+stocks = sector_df["Ticker"].tolist()
+
+st.info(
+    f"{len(stocks)} stocks found in {selected_sector}"
+)
+
+# --------------------------------------------------
+# DOWNLOAD DATA
+# --------------------------------------------------
+
+@st.cache_data(show_spinner=False)
+def download_data(symbols):
 
     data = yf.download(
-        [t1, t2],
-        period=period,
+        symbols,
+        period="2y",
         auto_adjust=True,
-        progress=False
+        progress=False,
+        group_by="ticker"
     )
 
-    data = data["Close"]
-
-    return data.dropna()
+    return data
 
 
-if st.button("Analyze Pair"):
+# --------------------------------------------------
+# SCAN BUTTON
+# --------------------------------------------------
 
-    df = get_data(
-        ticker1,
-        ticker2,
-        lookback
-    )
+if st.button("Run Scanner"):
 
-    if len(df) < 50:
-        st.error("Insufficient data")
+    if len(stocks) < 2:
+
+        st.error(
+            "Sector has less than 2 stocks."
+        )
+
         st.stop()
 
-    p1 = df.iloc[:,0]
-    p2 = df.iloc[:,1]
+    with st.spinner("Downloading Yahoo Data..."):
 
-    # ---------------------------
-    # Correlations
-    # ---------------------------
+        raw_data = download_data(stocks)
 
-    ret1 = p1.pct_change().dropna()
-    ret2 = p2.pct_change().dropna()
+    results = []
 
-    close_corr = p1.corr(p2)
-    return_corr = ret1.corr(ret2)
-
-    # ---------------------------
-    # Variables
-    # ---------------------------
-
-    spread = p1 - p2
-
-    differential = p1 - p2
-
-    ratio = p1 / p2
-
-    # ---------------------------
-    # Statistics
-    # ---------------------------
-
-    mean_ratio = ratio.mean()
-
-    median_ratio = ratio.median()
-
-    mode_ratio = ratio.mode()
-
-    mode_ratio = (
-        mode_ratio.iloc[0]
-        if len(mode_ratio)
-        else np.nan
+    pairs = list(
+        combinations(stocks, 2)
     )
 
-    std_ratio = ratio.std()
+    progress = st.progress(0)
 
-    abs_dev = np.mean(
-        np.abs(
-            ratio - mean_ratio
+    total_pairs = len(pairs)
+
+    for idx, (s1, s2) in enumerate(pairs):
+
+        try:
+
+            p1 = raw_data[s1]["Close"]
+
+            p2 = raw_data[s2]["Close"]
+
+            pair_df = pd.concat(
+                [p1, p2],
+                axis=1
+            )
+
+            pair_df.columns = ["A", "B"]
+
+            pair_df.dropna(
+                inplace=True
+            )
+
+            if len(pair_df) < 100:
+                continue
+
+            # ----------------
+            # Correlation
+            # ----------------
+
+            correlation = (
+                pair_df["A"]
+                .pct_change()
+                .corr(
+                    pair_df["B"]
+                    .pct_change()
+                )
+            )
+
+            # ----------------
+            # Ratio
+            # ----------------
+
+            ratio = (
+                pair_df["A"]
+                / pair_df["B"]
+            )
+
+            mean_ratio = ratio.mean()
+
+            std_ratio = ratio.std()
+
+            latest_ratio = (
+                ratio.iloc[-1]
+            )
+
+            # ----------------
+            # Density Curve
+            # ----------------
+
+            density = norm.cdf(
+                latest_ratio,
+                loc=mean_ratio,
+                scale=std_ratio
+            )
+
+            signal = "NO TRADE"
+
+            trade = ""
+
+            if (
+                density >= 0.003
+                and density <= 0.025
+            ):
+
+                signal = "LONG"
+
+                trade = (
+                    f"BUY {s1} | SELL {s2}"
+                )
+
+            elif (
+                density >= 0.975
+                and density <= 0.997
+            ):
+
+                signal = "SHORT"
+
+                trade = (
+                    f"SELL {s1} | BUY {s2}"
+                )
+
+            results.append({
+
+                "Stock A":
+                s1.replace(".NS", ""),
+
+                "Stock B":
+                s2.replace(".NS", ""),
+
+                "Correlation":
+                round(correlation, 3),
+
+                "Latest Ratio":
+                round(latest_ratio, 4),
+
+                "Mean Ratio":
+                round(mean_ratio, 4),
+
+                "Std Dev":
+                round(std_ratio, 4),
+
+                "Density":
+                round(density, 4),
+
+                "Signal":
+                signal,
+
+                "Trade":
+                trade
+
+            })
+
+        except Exception:
+            pass
+
+        progress.progress(
+            (idx + 1) / total_pairs
         )
+
+    result_df = pd.DataFrame(
+        results
     )
 
-    # ---------------------------
-    # SD Table
-    # ---------------------------
+    if result_df.empty:
 
-    sd_table = pd.DataFrame({
-        "Level":[
-            "+3 SD",
-            "+2 SD",
-            "+1 SD",
-            "Mean",
-            "-1 SD",
-            "-2 SD",
-            "-3 SD"
-        ],
-        "Value":[
-            mean_ratio + 3*std_ratio,
-            mean_ratio + 2*std_ratio,
-            mean_ratio + 1*std_ratio,
-            mean_ratio,
-            mean_ratio - 1*std_ratio,
-            mean_ratio - 2*std_ratio,
-            mean_ratio - 3*std_ratio,
+        st.warning(
+            "No valid pairs found."
+        )
+
+        st.stop()
+
+    # --------------------------------------------------
+    # TRADE SIGNALS
+    # --------------------------------------------------
+
+    trade_df = result_df[
+        result_df["Signal"] != "NO TRADE"
+    ]
+
+    st.subheader(
+        "Trade Opportunities"
+    )
+
+    if len(trade_df) == 0:
+
+        st.warning(
+            "No active LONG/SHORT signals."
+        )
+
+    else:
+
+        trade_df = (
+            trade_df
+            .sort_values(
+                "Density"
+            )
+        )
+
+        st.dataframe(
+            trade_df,
+            use_container_width=True
+        )
+
+    # --------------------------------------------------
+    # ALL PAIRS
+    # --------------------------------------------------
+
+    st.subheader(
+        "All Pairs"
+    )
+
+    st.dataframe(
+        result_df,
+        use_container_width=True
+    )
+
+    # --------------------------------------------------
+    # SUMMARY
+    # --------------------------------------------------
+
+    long_count = len(
+        trade_df[
+            trade_df["Signal"] == "LONG"
         ]
-    })
-
-    # ---------------------------
-    # Density Curve
-    # ---------------------------
-
-    latest_ratio = ratio.iloc[-1]
-
-    density = norm.cdf(
-        latest_ratio,
-        loc=mean_ratio,
-        scale=std_ratio
     )
 
-    # ---------------------------
-    # Trade Signal
-    # ---------------------------
+    short_count = len(
+        trade_df[
+            trade_df["Signal"] == "SHORT"
+        ]
+    )
 
-    signal = "NO TRADE"
-
-    action = ""
-
-    if 0.003 <= density <= 0.025:
-
-        signal = "LONG PAIR"
-
-        action = (
-            f"BUY {ticker1} "
-            f"& SELL {ticker2}"
-        )
-
-    elif 0.975 <= density <= 0.997:
-
-        signal = "SHORT PAIR"
-
-        action = (
-            f"SELL {ticker1} "
-            f"& BUY {ticker2}"
-        )
-
-    # ---------------------------
-    # Summary
-    # ---------------------------
-
-    c1,c2,c3,c4 = st.columns(4)
+    c1, c2, c3 = st.columns(3)
 
     c1.metric(
-        "Close Correlation",
-        round(close_corr,3)
+        "Pairs Analysed",
+        len(result_df)
     )
 
     c2.metric(
-        "Return Correlation",
-        round(return_corr,3)
+        "Long Signals",
+        long_count
     )
 
     c3.metric(
-        "Latest Ratio",
-        round(latest_ratio,3)
-    )
-
-    c4.metric(
-        "Density Curve",
-        round(density,4)
-    )
-
-    st.subheader("Signal")
-
-    st.success(signal)
-
-    if action:
-        st.info(action)
-
-    # ---------------------------
-    # Statistics
-    # ---------------------------
-
-    stats_df = pd.DataFrame({
-        "Metric":[
-            "Mean",
-            "Median",
-            "Mode",
-            "Std Dev",
-            "Absolute Deviation"
-        ],
-        "Value":[
-            mean_ratio,
-            median_ratio,
-            mode_ratio,
-            std_ratio,
-            abs_dev
-        ]
-    })
-
-    st.subheader("Ratio Statistics")
-
-    st.dataframe(
-        stats_df,
-        use_container_width=True
-    )
-
-    st.subheader(
-        "Standard Deviation Table"
-    )
-
-    st.dataframe(
-        sd_table,
-        use_container_width=True
-    )
-
-    # ---------------------------
-    # Ratio Chart
-    # ---------------------------
-
-    fig = go.Figure()
-
-    fig.add_trace(
-        go.Scatter(
-            x=ratio.index,
-            y=ratio,
-            name="Ratio"
-        )
-    )
-
-    fig.add_hline(
-        y=mean_ratio,
-        line_dash="dash",
-        annotation_text="Mean"
-    )
-
-    fig.add_hline(
-        y=mean_ratio + 2*std_ratio,
-        line_color="red",
-        annotation_text="+2 SD"
-    )
-
-    fig.add_hline(
-        y=mean_ratio - 2*std_ratio,
-        line_color="green",
-        annotation_text="-2 SD"
-    )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
-    )
-
-    # ---------------------------
-    # Latest Data
-    # ---------------------------
-
-    output = pd.DataFrame({
-        "Price A":p1,
-        "Price B":p2,
-        "Spread":spread,
-        "Differential":differential,
-        "Ratio":ratio
-    })
-
-    st.subheader("Pair Data")
-
-    st.dataframe(
-        output.tail(50),
-        use_container_width=True
+        "Short Signals",
+        short_count
     )
